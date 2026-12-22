@@ -22,6 +22,8 @@ labels:
   power: Vermogen
   fans: Ventilatoren
   auto: Auto
+  # De overige Auto-labels staan als standaardwaarden in pelletkachel-card.js.
+  auto_settings: Auto-instellingen
   manual: Manueel
   eco: Eco
   turn_on: Aanzetten
@@ -41,6 +43,8 @@ labels:
 
 entities:
   target: number.pelletkachel_doeltemperatuur
+  # Optioneel. Voeg toe na de firmware-update om Auto-instellingen te tonen.
+  auto_rules: text.pelletkachel_auto_regels
   last_command: sensor.pelletkachel_laatste_opdracht_details
   temperature: sensor.woonkamer_temperatuur
   command_mode: sensor.pelletkachel_laatste_opdracht_modus

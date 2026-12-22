@@ -8,18 +8,16 @@
 # Behoud wifi, display, SPI en het bestaande sx127x-blok in het hoofdbestand.
 # Laad de oude ontvangst-package niet tegelijk; geen extra remote_receiver-blok.
 #
-# Versie 1.2.1: Auto is de regeling op basis van de HA-livingsensor.
+# Auto regelt op basis van de HA-livingsensor en bewaarde temperatuurregels.
 # Doeltemperatuur: 10..30 °C, stap 0.5, eerste waarde 20; daarna bewaard.
-# Verschil doel-gemeten: >=2 -> 5; 0.5..1 -> 3; <0.5 -> 1.
-# Tussen 1 en 2: vorige regelstand; bij eerste gebruik huidige 1/3/5, anders 3.
-# Elke nieuwe regelstand zet vermogen EN fan1; fan2 blijft onafhankelijk.
-# Handmatige fan1-keuze blijft tot volgende overgang naar een andere regelstand.
+# Standaard: >=2 °C onder doel -> 5/5; >1 °C onder doel -> 3/3; anders 1/1.
+# De hoogste toepasselijke drempel bepaalt vermogen en fan1; fan2 blijft onafhankelijk.
 # Auto stuurt MANUAL-pakketten; alleen ESPHome bepaalt dan het vermogen.
 # Manueel/Eco stoppen deze regeling. Uit/onbekend en herstart starten nooit zelf.
 # Wijzigingen vanuit de afstandsbediening worden ontvangen en kunnen HA overrulen.
 # Bij ontbrekende temperatuur/API gaat actieve Auto naar vermogen/fan1=1.
 # Auto inschakelen zonder geldige temperatuur wordt geweigerd; Uit blijft mogelijk.
-# Een streeftemperatuur bereiken schakelt NIET uit: minimumvermogen blijft 1.
+# Auto schakelt de kachel niet uit. Standaard draait ze rond het doel op stand 1.
 # Fan2=0 bevestigd met een ontvangen pakket op de geteste kachel.
 # Softwarevalidatie is geen bevestiging dat de kachel een radio-opdracht uitvoert.
 
@@ -61,11 +59,19 @@ esphome:
       - text_sensor.template.publish:
           id: mcz_regelstatus
           state: "Inactief"
+      - lambda: id(mcz_auto_regels_tekst).publish_state(id(mcz_auto_regels));
 globals:
-  - id: mcz_regelstand
-    type: int
+  # Eerst vermogen en ventilator 1 voor 'Anders'. Daarna per regel drie cijfers
+  # voor het verschil in tienden °C, inclusief (1) of exclusief (0), vermogen en fan.
+  - id: mcz_auto_regels
+    type: std::string
+    restore_value: yes
+    max_restore_data_length: 62
+    initial_value: '"11020155010033"'
+  - id: mcz_auto_actief
+    type: bool
     restore_value: no
-    initial_value: '0'
+    initial_value: 'false'
   - id: mcz_tx_bezig
     type: bool
     restore_value: no
@@ -291,7 +297,7 @@ remote_receiver:
           char details[150];
           snprintf(details, sizeof(details), "{\"source\":\"remote\",\"mode\":\"%s\",\"power\":%u,\"fan1\":%u,\"fan2\":%u}", mode, power, fan1, fan2);
           id(mcz_details).publish_state(details);
-          if (mode_num != 2) id(mcz_regelstand) = 0;
+          if (mode_num != 2) id(mcz_auto_actief) = false;
           if (mode_num != 0) {
             auto call = id(mcz_keuze_modus).make_call();
             call.set_option(mode);
@@ -373,6 +379,35 @@ select:
     initial_option: "AUTO"
     options: ["1", "2", "3", "4", "5", "AUTO", "0"]  # Achteraan: behoud opgeslagen optie-indexen.
 
+text:
+  - platform: template
+    name: "Auto regels"
+    id: mcz_auto_regels_tekst
+    entity_category: config
+    mode: text
+    min_length: 2
+    max_length: 62
+    set_action:
+      - lambda: |-
+          const auto valid_level = [](char digit) { return digit >= '1' && digit <= '5'; };
+          bool valid = x.size() >= 2 && x.size() <= 62 && (x.size() - 2) % 6 == 0 &&
+              x.find_first_not_of("0123456789") == std::string::npos &&
+              valid_level(x[0]) && valid_level(x[1]);
+          int previous_threshold = 301;
+          for (size_t offset = 2; valid && offset < x.size(); offset += 6) {
+            const int threshold = (x[offset] - '0') * 100 + (x[offset + 1] - '0') * 10 + (x[offset + 2] - '0');
+            valid = threshold < previous_threshold && x[offset + 3] <= '1' &&
+                valid_level(x[offset + 4]) && valid_level(x[offset + 5]);
+            previous_threshold = threshold;
+          }
+          if (!valid) {
+            ESP_LOGW("mcz_regeling", "Ongeldige Auto-regels geweigerd.");
+            return;
+          }
+          id(mcz_auto_regels) = x;
+          id(mcz_auto_regels_tekst).publish_state(x);
+          id(mcz_regel).execute();
+
 number:
   - platform: template
     name: "Doeltemperatuur"
@@ -428,41 +463,75 @@ interval:
 
 script:
   # Maak een momentopname van de keuzes zodat ontvangen data een wachtende
-  # opdracht niet onbedoeld wijzigt. Actie: 0=Uit, 1=Aan, 2=instellingen toepassen.
+  # opdracht niet onbedoeld wijzigt. Actie: 0=Uit, 1=Aan, 2=toepassen,
+  # 3=Auto herberekenen en alleen zenden bij wijziging of overgang naar Auto.
   - id: mcz_opdracht_maken
     mode: single
     parameters:
       actie: int
     then:
       - lambda: |-
-          if (actie == 2 && id(mcz_laatste_modus) <= 0) {
+          if (actie >= 2 && id(mcz_laatste_modus) <= 0) {
             ESP_LOGW("mcz_tx", "Laatste opdracht is OFF/onbekend. Gebruik Aan om te starten.");
             return;
           }
           const auto mode_name = id(mcz_keuze_modus).current_option().str();
+          const auto fan_value = [](const std::string &option) {
+            return option.size() == 1 && option[0] >= '0' && option[0] <= '5' ? option[0] - '0' : 6;
+          };
+          int power = (int)id(mcz_keuze_vermogen).state;
+          int fan1 = fan_value(id(mcz_keuze_fan1).current_option().str());
           if (actie != 0 && mode_name == "AUTO") {
-            const bool available = api::global_api_server->is_connected_with_state_subscription()
-                && std::isfinite(id(mcz_living).state) && std::isfinite(id(mcz_doeltemperatuur).state);
-            if (actie == 1 && !available) {
+            const float actual = id(mcz_living).state;
+            const float target = id(mcz_doeltemperatuur).state;
+            const bool connected = api::global_api_server->is_connected_with_state_subscription();
+            const bool valid = connected && std::isfinite(actual) && std::isfinite(target);
+            if (actie == 1 && !valid) {
               id(mcz_regelstatus).publish_state("Geen temperatuur: Auto niet gestart");
               ESP_LOGW("mcz_regeling", "Auto niet gestart: geen geldige livingtemperatuur/API.");
               return;
             }
-            id(mcz_auto_bereken).execute(actie == 1);
+            int next_power = 1;
+            int next_fan = 1;
+            if (valid) {
+              const auto &rules = id(mcz_auto_regels);
+              size_t levels = 0;  // 'Anders' staat vooraan in de opgeslagen regels.
+              for (size_t offset = 2; offset < rules.size(); offset += 6) {
+                const int threshold = (rules[offset] - '0') * 100 + (rules[offset + 1] - '0') * 10 + (rules[offset + 2] - '0');
+                const float boundary = target - threshold / 10.0f;
+                if (actual < boundary || (actual == boundary && rules[offset + 3] == '1')) {
+                  levels = offset + 4;
+                  break;
+                }
+              }
+              next_power = rules[levels] - '0';
+              next_fan = rules[levels + 1] - '0';
+              id(mcz_regelstatus).publish_state("Auto actief");
+            } else {
+              if (!connected && std::isfinite(actual)) id(mcz_living).publish_state(NAN);
+              id(mcz_regelstatus).publish_state("Geen temperatuur/API: minimumstand 1");
+            }
+            if (actie == 3 && id(mcz_auto_actief) && id(mcz_laatste_modus) == 1 &&
+                power == next_power && fan1 == next_fan) return;
+            if (power != next_power) {
+              auto call = id(mcz_keuze_vermogen).make_call();
+              call.set_value(next_power);
+              call.perform();
+            }
+            if (fan1 != next_fan) {
+              auto call = id(mcz_keuze_fan1).make_call();
+              call.set_option(std::string(1, '0' + next_fan));
+              call.perform();
+            }
+            power = next_power;
+            fan1 = next_fan;
+            id(mcz_auto_actief) = true;
           } else {
-            id(mcz_regelstand) = 0;
+            id(mcz_auto_actief) = false;
             id(mcz_regelstatus).publish_state("Inactief");
           }
           const int mode = actie == 0 ? 0 : (mode_name == "ECO" ? 3 : 1);
-          const int power = (int)id(mcz_keuze_vermogen).state;
-          auto fan_value = [](const std::string &s) -> int {
-            if (s == "AUTO") return 6;
-            if (s.size() == 1 && s[0] >= '0' && s[0] <= '5') return s[0] - '0';
-            return 6;
-          };
-          id(mcz_zend).execute(mode, power,
-                              fan_value(id(mcz_keuze_fan1).current_option().str()),
-                              fan_value(id(mcz_keuze_fan2).current_option().str()));
+          id(mcz_zend).execute(mode, power, fan1, fan_value(id(mcz_keuze_fan2).current_option().str()));
 
   - id: mcz_zend
     mode: queued
@@ -551,63 +620,14 @@ script:
             lambda: 'return !id(mcz_tx_bezig);'
       - delay: 100ms
 
-  # Pure berekening/control-update; deze script zendt zelf niets.
-  - id: mcz_auto_bereken
-    mode: single
-    parameters:
-      force_fan: bool
-    then:
-      - lambda: |-
-          const float actual = id(mcz_living).state;
-          const float target = id(mcz_doeltemperatuur).state;
-          const bool connected = api::global_api_server->is_connected_with_state_subscription();
-          const bool valid = connected && std::isfinite(actual) && std::isfinite(target);
-          int next = id(mcz_regelstand);
-          if (next != 1 && next != 3 && next != 5) {
-            const int saved = (int)id(mcz_keuze_vermogen).state;
-            next = (saved == 1 || saved == 3 || saved == 5) ? saved : 3;
-          }
-          if (!valid) {
-            next = 1;
-            force_fan = true;
-            if (!connected && std::isfinite(actual)) id(mcz_living).publish_state(NAN);
-            id(mcz_regelstatus).publish_state("Geen temperatuur/API: minimumstand 1");
-          } else {
-            const float difference = target - actual;
-            if (difference >= 2.0f) next = 5;
-            else if (difference < 0.5f) next = 1;
-            else if (difference <= 1.0f) next = 3;
-            id(mcz_regelstatus).publish_state("Auto actief");
-          }
-          if (force_fan || next != id(mcz_regelstand)) {
-            auto fan = id(mcz_keuze_fan1).make_call();
-            fan.set_option(std::to_string(next));
-            fan.perform();
-          }
-          id(mcz_regelstand) = next;
-          if ((int)id(mcz_keuze_vermogen).state != next) {
-            auto power = id(mcz_keuze_vermogen).make_call();
-            power.set_value(next);
-            power.perform();
-          }
-
   - id: mcz_regel
     mode: restart
     then:
       - delay: 500ms
       - lambda: |-
           if (id(mcz_laatste_modus) <= 0 || id(mcz_keuze_modus).current_option().str() != "AUTO") {
-            id(mcz_regelstand) = 0;
+            id(mcz_auto_actief) = false;
             id(mcz_regelstatus).publish_state("Inactief");
             return;
           }
-          if (id(mcz_tx_bezig) || id(mcz_zend).is_running()) return;
-          const int old_power = (int)id(mcz_keuze_vermogen).state;
-          const auto old_fan = id(mcz_keuze_fan1).current_option().str();
-          const int old_stage = id(mcz_regelstand);
-          id(mcz_auto_bereken).execute(false);
-          if (old_power != (int)id(mcz_keuze_vermogen).state ||
-              old_fan != id(mcz_keuze_fan1).current_option().str() ||
-              old_stage == 0 || id(mcz_laatste_modus) != 1) {
-            id(mcz_opdracht_maken).execute(2);
-          }
+          if (!id(mcz_tx_bezig) && !id(mcz_zend).is_running()) id(mcz_opdracht_maken).execute(3);

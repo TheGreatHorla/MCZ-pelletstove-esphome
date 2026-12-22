@@ -15,14 +15,25 @@ I have a lot of things in Home Assistant but my pelletstove is to old (around 13
 - Receives signals from the original remote control and updates settings in HA accordingly.
 - Retains settings and target temperature.
 - Automatic control using an existing HA temperature sensor; functions even when the dashboard is closed.
+- Auto rules (thresholds, power and Fan 1) can be edited from the card and are stored on the ESP32.
 - Card displaying target temperature (+/−), measured temperature, modes, fan settings, and the most recent command.
 - OLED display showing device name/IP address, set to 30% contrast, with the text position shifting every five minutes to avoid burn-in on the screen.
 
-The card uses on the auto setting an external temperature sensor (I have a cheap [Xiaomi](LYWSD03MMC)) to use as a thermostat:
-  - greater than 2 °C difference: power and ventilator 1 on full
-  - between 0,5 and 1 °C: power and ventilator 1 on 3
-  - < 0,5 °C: both on 1
-  - ventilator 2 is on the side if you use a pipe to another room. Which I don't so it's always off.
+### Auto mode
+In Auto, ESPHome uses a Home Assistant temperature sensor (I have a cheap Xiaomi LYWSD03MMC) to select the power and Fan 1 settings. These are the default rules:
+
+| Room temperature | Power | Fan 1 |
+| --- | ---: | ---: |
+| At least 2 °C below the target | 5 | 5 |
+| More than 1 °C and less than 2 °C below the target | 3 | 3 |
+| At most 1 °C below the target, at the target, or above it | 1 | 1 |
+
+Open **Auto-instellingen** in the card header to edit the thresholds and both settings inline. You can save up to ten threshold rules plus an **Anders** fallback. The highest matching threshold takes effect. Use `≥` to include its boundary or `>` to exclude it. ESPHome stores the rules across restarts. Choosing a Fan 1 setting directly while in Auto switches the card to Manual. Fan 2 has its own setting.
+
+Good to know:
+- **Auto never turns the stove off.** With the default rules it keeps running at power 1, so the room can get warmer than the target. Turn it off yourself or with an automation.
+- Auto cannot be started without a valid temperature. If the temperature or the connection to Home Assistant is lost while Auto is running, power and Fan 1 drop to 1 until it is back.
+- There is no hysteresis: if the temperature hovers around a threshold, the stove can switch between two levels. Choose your thresholds accordingly.
 
 <img width="615" height="832" alt="Pelletstove_card" src="https://github.com/user-attachments/assets/bde2b6dd-e948-4d25-8522-2b6770767c61" />
 
@@ -38,7 +49,7 @@ Home Assistant with ESPHome addon (I'm on 2026.10.0). I'm from Belgium so it's i
 ## Installation
 1. create in ESPHome a new device and use pelletkachel.example.yaml to build the firmware. Use your own secrets for the wifi, etc. ;-)
 2. place mcz-bediening.yaml in /homeassistant/esphome/packages/
-3. Leave mcz_remote_id: "0x000000"` for now. Validate and install through USB. Use wifi for later updates.
+3. Set `mcz_living_sensor` to your own temperature sensor. Leave `mcz_remote_id: "0x000000"` for now. Validate and install through USB. Use wifi for later updates.
 4. Find your own remote ID:
    1. With an ID of `0x000000`, the ESP is in **listening mode**. Transmission is blocked in this state.
    2. Open the ESPHome logs and place the remote control near the LilyGO device.
@@ -48,5 +59,10 @@ Home Assistant with ESPHome addon (I'm on 2026.10.0). I'm from Belgium so it's i
    6. Enter those six hex characters into the firmware ESPHome file, prefixed with `0x`
    7. Reinstall the firmware. Now, only packets with this ID will be processed as valid commands, and the card will be able to transmit.
 5. Put pelletkachel-card.js in /homeassistant/www/ (if www didn't exist, restart HA)
-6. add the following in HA in settings --> dashboard --> three dots in the top right corner --> sources and add "/local/pelletkachel-card.js?v=1.2.1" as a js source.
-7. Optional: check in developer tools --> statuses if all entities exist.
+6. In Home Assistant, open Settings → Dashboards → ⋮ → Resources and add or update the JavaScript resource to `/local/pelletkachel-card.js?v=1.3.4`.
+7. Use `kaart.example.yaml` to configure the card. After the firmware update, the card can find **Auto regels** automatically when its entity ID shares the prefix of the target temperature entity. To specify a different ID, set `entities.auto_rules` to the actual `text` entity ID.
+
+## Updating from card version 1.2.1
+1. Replace `mcz-bediening.yaml` and reinstall the firmware over wifi. Keep your own `mcz_remote_id` and `mcz_living_sensor`.
+2. Replace `pelletkachel-card.js` and change the resource URL to `?v=1.3.4`, so the browser does not keep using the old version.
+3. Check the Auto rules: the defaults differ from the old fixed thresholds. Between 0.5 and 1 °C below the target the stove now runs at 1 instead of 3, and between 1 and 2 °C it runs at 3 instead of keeping the previous level.

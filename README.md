@@ -35,7 +35,9 @@ Good to know:
 - Auto cannot be started without a valid temperature. If the temperature or the connection to Home Assistant is lost while Auto is running, power and Fan 1 drop to 1 until it is back.
 - There is no hysteresis: if the temperature hovers around a threshold, the stove can switch between two levels. Choose your thresholds accordingly.
 
-<img width="505" height="696" alt="Pelletstove_card" src="Pelletstove_card.png" />
+<img width="48%" align="top" alt="Pellet stove card" src="Pelletstove_card.png" /> <img width="48%" align="top" alt="Pellet stove card with the Auto rules opened" src="Pelletstove_card_auto_rules.png" />
+
+*Left: the card. Right: the same card with **Auto-instellingen** opened, showing the default thermostat rules.*
 
 You can still use the original remote. The card updates the settings when changed through the remote but please be advised that the AUTO mode on this package is different from the AUTO mode from the original remote. I have no idea which AUTO settings the pelletstove would use... **I would advise to only use the existing remote with this software if you use the MANUAL setting**.
 
